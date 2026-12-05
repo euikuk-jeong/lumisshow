@@ -13,6 +13,20 @@ let _matchedFaces = [];        // 로드된 추정 얼굴 누적 — 리스트 �
 let _labeledOffset = 0;
 let _labeledFaces = [];        // 로드된 확정 얼굴 누적 — 라이트박스 인덱스·리스트 보기 재렌더용
 let _labeledSelected = new Set();
+// 확정 얼굴 정렬·검색 — 같은 인물 안에서 확정 해제 등으로 재렌더돼도 유지되도록
+// 인물이 바뀔 때만 초기화한다(_labeledFilterPersonId 비교).
+const LABELED_SORT_OPTIONS = [
+  ['added_desc', '최근 추가순'],
+  ['added_asc', '오래된 추가순'],
+  ['labeled_desc', '최근 확정순'],
+  ['mtime_desc', '파일 날짜 최신순'],
+  ['mtime_asc', '파일 날짜 오래된순'],
+  ['path_asc', '경로순'],
+];
+let _labeledSort = 'added_desc';
+let _labeledQuery = '';
+let _labeledFilterPersonId = null;
+let _labeledSearchTimer = null;
 let _coverFaceId = null;       // 현재 인물 커버로 지정된 face_id(자동 폴백 포함, GET 응답 그대로)
 let _viewMode = 'grid';        // 'grid' | 'list' — 추정·확정 얼굴 공통 보기 모드
 let _reviewCandidates = [];    // 무시 얼굴 재검토 후보 — 클라이언트 로컬 숨기기 반영용
@@ -32,6 +46,12 @@ export async function renderAdminPersonDetail(personId) {
   _labeledOffset = 0;
   _labeledFaces = [];
   _labeledSelected = new Set();
+  if (_labeledFilterPersonId !== personId) {
+    _labeledFilterPersonId = personId;
+    _labeledSort = 'added_desc';
+    _labeledQuery = '';
+  }
+  clearTimeout(_labeledSearchTimer);
   _viewMode = 'grid';
   _coverFaceId = null;
   _reviewCandidates = [];
@@ -102,6 +122,14 @@ export async function renderAdminPersonDetail(personId) {
     </div>
 
     <h3 class="section-title" style="margin-top:28px">확정 얼굴</h3>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+      <select id="labeled-sort" class="form-input" style="width:auto">
+        ${LABELED_SORT_OPTIONS.map(([v, label]) =>
+          `<option value="${v}"${v === _labeledSort ? ' selected' : ''}>${label}</option>`).join('')}
+      </select>
+      <input type="search" id="labeled-search" class="form-input" style="width:auto;flex:1;min-width:160px;max-width:320px"
+             placeholder="파일명·경로 검색" value="${esc(_labeledQuery)}">
+    </div>
     <div id="labeled-toolbar" style="display:none;margin-bottom:10px">
       <button class="btn btn-ghost btn-sm" id="btn-labeled-unlabel-selected" disabled>선택 확정 해제</button>
     </div>
@@ -137,6 +165,25 @@ export async function renderAdminPersonDetail(personId) {
     loadLabeledFaces(personId, { append: true });
   });
   document.getElementById('btn-labeled-unlabel-selected').addEventListener('click', () => unlabelSelectedLabeled(personId));
+  document.getElementById('labeled-sort').addEventListener('change', (e) => {
+    _labeledSort = e.target.value;
+    reloadLabeledFaces(personId);
+  });
+  const labeledSearch = document.getElementById('labeled-search');
+  let labeledComposing = false;
+  const scheduleLabeledSearch = () => {
+    clearTimeout(_labeledSearchTimer);
+    _labeledSearchTimer = setTimeout(() => {
+      const q = labeledSearch.value.trim();
+      if (q === _labeledQuery) return;
+      _labeledQuery = q;
+      reloadLabeledFaces(personId);
+    }, 300);
+  };
+  // 한글 IME 조합 중에는 요청하지 않음 — 조합 완료(compositionend) 시점에 검색
+  labeledSearch.addEventListener('compositionstart', () => { labeledComposing = true; });
+  labeledSearch.addEventListener('compositionend', () => { labeledComposing = false; scheduleLabeledSearch(); });
+  labeledSearch.addEventListener('input', () => { if (!labeledComposing) scheduleLabeledSearch(); });
   document.getElementById('btn-review-ignored').addEventListener('click', () => startReview(personId));
 
   document.getElementById('btn-rename').addEventListener('click', async () => {
@@ -356,13 +403,28 @@ async function confirmByThreshold(personId) {
 
 // ── 확정 얼굴: 목록 + 확정 해제 (개별/일괄) ─────────────────────────────
 
+// 정렬·검색 변경 — 첫 페이지부터 다시 로드(선택은 보이지 않게 될 수 있어 해제)
+function reloadLabeledFaces(personId) {
+  _labeledOffset = 0;
+  _labeledSelected.clear();
+  document.getElementById('labeled-content').innerHTML = '<div class="loading"></div>';
+  document.getElementById('btn-labeled-more').style.display = 'none';
+  loadLabeledFaces(personId);
+}
+
+let _labeledLoadSeq = 0;
+
 async function loadLabeledFaces(personId, { append = false } = {}) {
   const moreBtn = document.getElementById('btn-labeled-more');
+  const seq = ++_labeledLoadSeq;
+  const params = new URLSearchParams({
+    source: 'labeled', limit: LABELED_PAGE_SIZE, offset: _labeledOffset, sort: _labeledSort,
+  });
+  if (_labeledQuery) params.set('q', _labeledQuery);
   try {
-    const { faces } = await api.get(
-      `/api/admin/people/${personId}/faces?source=labeled&limit=${LABELED_PAGE_SIZE}&offset=${_labeledOffset}`
-    );
+    const { faces } = await api.get(`/api/admin/people/${personId}/faces?${params}`);
     if (!document.getElementById('labeled-content')) return; // 페이지 이탈
+    if (seq !== _labeledLoadSeq) return; // 정렬·검색이 그 사이 바뀜 — 오래된 응답 폐기
 
     if (!append) _labeledFaces = [];
     _labeledFaces.push(...faces);
@@ -378,7 +440,9 @@ function renderLabeledContent(personId) {
   const el = document.getElementById('labeled-content');
   if (!el) return;
   if (!_labeledFaces.length) {
-    el.innerHTML = '<p class="text-muted">확정된 얼굴이 없습니다. 미분류 얼굴에서 지정하세요.</p>';
+    el.innerHTML = _labeledQuery
+      ? '<p class="text-muted">검색어와 일치하는 확정 얼굴이 없습니다.</p>'
+      : '<p class="text-muted">확정된 얼굴이 없습니다. 미분류 얼굴에서 지정하세요.</p>';
     updateLabeledToolbar();
     return;
   }
