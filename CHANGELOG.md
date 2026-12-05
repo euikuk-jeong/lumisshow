@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.22.0] - 2026-12-05
+
+### Added
+- **인물 상세 확정 얼굴 정렬**: '확정 얼굴' 섹션에 정렬 드롭다운 추가 — 최근 추가순(기본) /
+  오래된 추가순 / 최근 확정순 / 파일 날짜 최신순 / 파일 날짜 오래된순 / 경로순. 기존 "더 보기"
+  페이징(200개 단위)은 그대로 유지되며 정렬이 먼저 적용된 뒤 페이지가 나뉨
+- **확정 얼굴 파일명·경로 검색**: 검색어가 사진 경로(폴더명+파일명)에 포함된 사진의 얼굴만 표시
+  (영문 대소문자 무시, `%`/`_`는 일반 문자로 검색, 300ms 디바운스, 한글 IME 조합 중 요청 보류).
+  정렬·검색 상태는 같은 인물 화면에서 확정 해제 등으로 다시 그려져도 유지됨
+- `GET /api/admin/people/{id}/faces`에 `sort`(`added_desc` | `added_asc` | `labeled_desc` |
+  `mtime_desc` | `mtime_asc` | `path_asc`, `source=labeled`일 때만 적용)와 `q`(경로 부분일치)
+  파라미터 추가. 허용 값 외 `sort`는 422
+
 ## [2.21.0] - 2026-10-24
 
 ### Added
@@ -1637,7 +1650,8 @@ Phase 2 — AI 얼굴 인식 스마트 앨범. NAS 로컬 AI(InsightFace)로 사
 - ZIP 다운로드 (앨범 전체 스트리밍)
 - Docker 단일 컨테이너 구성 (FastAPI + Vanilla JS)
 
-[Unreleased]: https://github.com/euikuk-jeong/lumisshow/compare/v2.21.0...HEAD
+[Unreleased]: https://github.com/euikuk-jeong/lumisshow/compare/v2.22.0...HEAD
+[2.22.0]: https://github.com/euikuk-jeong/lumisshow/compare/v2.21.0...v2.22.0
 [2.21.0]: https://github.com/euikuk-jeong/lumisshow/compare/v2.20.1...v2.21.0
 [2.20.1]: https://github.com/euikuk-jeong/lumisshow/compare/v2.20.0...v2.20.1
 [2.20.0]: https://github.com/euikuk-jeong/lumisshow/compare/v2.19.0...v2.20.0
