@@ -348,6 +348,93 @@ async def test_person_faces_max_score_and_offset(admin_client):
     assert r.status_code == 422
 
 
+async def _seed_labeled_faces(person_id: int, paths_mtimes: list[tuple[str, float | None]]) -> list[int]:
+    """경로·mtime을 지정해 얼굴 삽입 + 확정 라벨. mtime=None이면 photos_analyzed 행 생략."""
+    from backend.models.ai_database import _ai_db_path
+
+    ids = []
+    async with aiosqlite.connect(_ai_db_path()) as db:
+        for path, mtime in paths_mtimes:
+            cur = await db.execute(
+                "INSERT INTO faces (photo_path, bbox, det_score, embedding) VALUES (?, ?, ?, ?)",
+                (path, "[0,0,10,10]", 0.9, b"\x00" * 8),
+            )
+            ids.append(cur.lastrowid)
+            await db.execute(
+                "INSERT INTO face_labels (face_id, person_id) VALUES (?, ?)", (cur.lastrowid, person_id)
+            )
+            if mtime is not None:
+                await db.execute(
+                    "INSERT OR IGNORE INTO photos_analyzed (path, mtime) VALUES (?, ?)", (path, mtime)
+                )
+        await db.commit()
+    return ids
+
+
+async def test_labeled_faces_sort(admin_client):
+    """확정 얼굴 정렬 — 기본은 최근 추가순(face id 내림차순)."""
+    pid = (await admin_client.post("/api/admin/people", json={"name": "지우"})).json()["id"]
+    ids = await _seed_labeled_faces(pid, [
+        ("b/2.jpg", 300.0), ("a/1.jpg", 100.0), ("c/3.jpg", None),
+    ])
+    url = f"/api/admin/people/{pid}/faces?source=labeled"
+
+    async def order(sort: str | None = None) -> list[int]:
+        r = await admin_client.get(url + (f"&sort={sort}" if sort else ""))
+        assert r.status_code == 200
+        return [f["face_id"] for f in r.json()["faces"]]
+
+    assert await order() == [ids[2], ids[1], ids[0]]
+    assert await order("added_desc") == [ids[2], ids[1], ids[0]]
+    assert await order("added_asc") == ids
+    # mtime 없는 얼굴(photos_analyzed 행 없음)은 방향과 무관하게 끝으로
+    assert await order("mtime_desc") == [ids[0], ids[1], ids[2]]
+    assert await order("mtime_asc") == [ids[1], ids[0], ids[2]]
+    assert await order("path_asc") == [ids[1], ids[0], ids[2]]
+    assert len(await order("labeled_desc")) == 3
+
+    # 페이지네이션은 정렬 후 적용
+    r = await admin_client.get(url + "&sort=added_asc&limit=1&offset=1")
+    assert [f["face_id"] for f in r.json()["faces"]] == [ids[1]]
+
+    # 허용되지 않은 sort 값 422 (ORDER BY 화이트리스트)
+    r = await admin_client.get(url + "&sort=f.id;DROP")
+    assert r.status_code == 422
+
+
+async def test_labeled_faces_search(admin_client):
+    """q — 사진 경로(폴더+파일명) 부분일치 필터, LIKE 와일드카드는 리터럴 취급."""
+    pid = (await admin_client.post("/api/admin/people", json={"name": "지우"})).json()["id"]
+    ids = await _seed_labeled_faces(pid, [
+        ("2024/제주여행/IMG_001.jpg", 1.0), ("2024/서울/IMG001.jpg", 2.0), ("2023/제주/DSC.jpg", 3.0),
+    ])
+    url = f"/api/admin/people/{pid}/faces"
+
+    async def search(q: str) -> list[int]:
+        r = await admin_client.get(url, params={"source": "labeled", "q": q})
+        assert r.status_code == 200
+        return [f["face_id"] for f in r.json()["faces"]]
+
+    assert await search("제주") == [ids[2], ids[0]]         # 폴더명 매칭
+    assert await search("img_") == [ids[0]]                # 파일명, 대소문자 무시, '_' 리터럴
+    assert await search("%") == []                         # '%' 리터럴
+    assert await search("2024/서울") == [ids[1]]            # 경로 구분자 포함
+    assert await search("  ") == [ids[2], ids[1], ids[0]]  # 공백만이면 필터 없음
+
+    # 다른 인물의 같은 경로 얼굴은 섞이지 않음
+    other = (await admin_client.post("/api/admin/people", json={"name": "민수"})).json()["id"]
+    await _seed_labeled_faces(other, [("2024/제주여행/other.jpg", 4.0)])
+    assert await search("제주") == [ids[2], ids[0]]
+
+    # matched에도 같은 필터 적용
+    face = (await _seed_faces(1))[0]  # 2024/photo_0.jpg
+    await _seed_match(face, pid, 0.8)
+    r = await admin_client.get(f"/api/admin/people/{pid}/faces", params={"source": "matched", "q": "photo"})
+    assert [f["face_id"] for f in r.json()["faces"]] == [face]
+    r = await admin_client.get(f"/api/admin/people/{pid}/faces", params={"source": "all", "q": "제주"})
+    assert {f["face_id"] for f in r.json()["faces"]} == {ids[0], ids[2]}
+
+
 async def test_person_photos_detail(admin_client):
     """슬라이드쇼용 상세 사진 목록 — URL 구성, 무시 교정 제외, 페이지네이션."""
     face_ids = await _seed_faces(3)

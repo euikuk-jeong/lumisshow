@@ -609,6 +609,20 @@ async def delete_person(
 # ── 얼굴 조회/교정 ────────────────────────────────────────────────────
 
 
+# 확정 얼굴 정렬 — 키는 API 값, 값은 ORDER BY 절(화이트리스트라 SQL 주입 없음).
+# "추가순"은 faces.id 기준: 워커가 분석 순서대로 INSERT하므로 사진이 라이브러리에
+# 추가된 순서와 같다(재분석 시 얼굴이 재생성돼 라벨도 사라지므로 확정 얼굴엔 영향 없음).
+# 파일 날짜는 photos_analyzed.mtime — 행이 없으면(NULL) 끝으로 보낸다.
+_LABELED_SORTS = {
+    "added_desc": "f.id DESC",
+    "added_asc": "f.id ASC",
+    "labeled_desc": "fl.labeled_at DESC, f.id DESC",
+    "mtime_desc": "pa.mtime IS NULL, pa.mtime DESC, f.id DESC",
+    "mtime_asc": "pa.mtime IS NULL, pa.mtime ASC, f.id ASC",
+    "path_asc": "f.photo_path ASC, f.id ASC",
+}
+
+
 @router.get("/people/{person_id}/faces")
 async def list_person_faces(
     person_id: int,
@@ -616,36 +630,49 @@ async def list_person_faces(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     max_score: Optional[float] = Query(default=None, ge=0.0, le=1.0),
+    sort: str = Query(default="added_desc", pattern=f"^({'|'.join(_LABELED_SORTS)})$"),
+    q: Optional[str] = Query(default=None, max_length=200),
     _: str = Depends(get_current_admin),
     db=Depends(get_ai_db),
 ):
     """인물의 얼굴 목록. labeled=사람이 확정, matched=자동 매칭(미확정).
 
     max_score 지정 시 matched 얼굴을 해당 점수 이하로 필터링
-    (임계값 미리보기용 — 특정 % 부근부터 바로 보고 싶을 때)."""
+    (임계값 미리보기용 — 특정 % 부근부터 바로 보고 싶을 때).
+    sort는 source=labeled일 때만 적용(그 외는 기존 source·점수순 유지).
+    q 지정 시 사진 경로(폴더+파일명)에 해당 문자열이 포함된 얼굴만 반환."""
     await _person_or_404(person_id, db)
+    path_filter, path_params = "", []
+    if q and q.strip():
+        # LIKE 와일드카드(%, _)를 리터럴로 취급 — 파일명에 '_'가 흔함
+        escaped = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        path_filter = " AND f.photo_path LIKE ? ESCAPE '\\'"
+        path_params = [f"%{escaped}%"]
     labeled_sql = """
         SELECT f.id AS face_id, f.photo_path, f.det_score,
                'labeled' AS source, NULL AS score
         FROM face_labels fl JOIN faces f ON f.id = fl.face_id
-        WHERE fl.person_id = ?"""
+        LEFT JOIN photos_analyzed pa ON pa.path = f.photo_path
+        WHERE fl.person_id = ?""" + path_filter
     matched_sql = """
         SELECT f.id AS face_id, f.photo_path, f.det_score,
                'matched' AS source, fm.score AS score
         FROM face_matches fm JOIN faces f ON f.id = fm.face_id
         WHERE fm.person_id = ?
-          AND fm.face_id NOT IN (SELECT face_id FROM face_labels)"""
-    matched_params = [person_id]
+          AND fm.face_id NOT IN (SELECT face_id FROM face_labels)""" + path_filter
+    matched_params = [person_id, *path_params]
     if max_score is not None:
         matched_sql += " AND fm.score <= ?"
         matched_params.append(max_score)
+    labeled_params = [person_id, *path_params]
     if source == "labeled":
-        sql, params = labeled_sql, [person_id]
+        sql, params = labeled_sql + f" ORDER BY {_LABELED_SORTS[sort]}", labeled_params
     elif source == "matched":
-        sql, params = matched_sql, matched_params
+        sql, params = matched_sql + " ORDER BY source, score DESC", matched_params
     else:
-        sql, params = f"{labeled_sql} UNION ALL {matched_sql}", [person_id, *matched_params]
-    sql += " ORDER BY source, score DESC LIMIT ? OFFSET ?"
+        sql = f"{labeled_sql} UNION ALL {matched_sql} ORDER BY source, score DESC"
+        params = [*labeled_params, *matched_params]
+    sql += " LIMIT ? OFFSET ?"
     async with db.execute(sql, (*params, limit, offset)) as cur:
         rows = await cur.fetchall()
     return {"faces": [dict(r) for r in rows]}
